@@ -1,0 +1,345 @@
+#!/usr/bin/env zsh
+# mac-hygiene: Read-only macOS health, cache & toolchain dashboard
+# Pure zsh, zero dependencies, respects NO_COLOR and non-TTY pipes.
+setopt local_options null_glob pipe_fail no_monitor no_bg_nice
+
+SKIP_BREW=0
+for arg in "$@"; do
+  case "$arg" in
+    --no-brew) SKIP_BREW=1 ;;
+    -h|--help)
+      print "Usage: mac-hygiene [--no-brew]"
+      print ""
+      print "Read-only dashboard covering disk usage, Trash, large caches,"
+      print "duplicate apps, user LaunchAgents, Python/Node toolchains, and Homebrew."
+      print ""
+      print "Options:"
+      print "  --no-brew   Skip 'brew outdated --verbose' (fast / offline mode)"
+      print "  -h, --help  Show this help message"
+      exit 0
+      ;;
+    *)
+      print -u2 "mac-hygiene: unknown option: $arg (try --help)"
+      exit 2
+      ;;
+  esac
+done
+
+# Terminal / color detection
+IS_TTY=0
+[[ -t 1 ]] && IS_TTY=1
+
+if (( IS_TTY )) && [[ -z "${NO_COLOR:-}" ]] || [[ "${FORCE_COLOR:-}" == "1" ]]; then
+  C_RESET=$'\e[0m'
+  C_BOLD=$'\e[1m'
+  C_DIM=$'\e[2m'
+  C_BORDER=$'\e[90m'
+  C_CYAN=$'\e[36m'
+  C_GREEN=$'\e[32m'
+  C_YELLOW=$'\e[33m'
+  C_RED=$'\e[31m'
+  C_MAGENTA=$'\e[35m'
+else
+  C_RESET='' C_BOLD='' C_DIM='' C_BORDER='' C_CYAN='' C_GREEN='' C_YELLOW='' C_RED='' C_MAGENTA=''
+fi
+
+# Temp dir & clean exit handler (always restore cursor on Ctrl-C)
+TMPDIR_MH="$(mktemp -d "${TMPDIR:-/tmp}/mac-hygiene.XXXXXX")"
+SPINNER_PID=""
+cleanup() {
+  if [[ -n "$SPINNER_PID" ]] && kill -0 "$SPINNER_PID" 2>/dev/null; then
+    kill "$SPINNER_PID" 2>/dev/null || true
+    wait "$SPINNER_PID" 2>/dev/null || true
+  fi
+  (( IS_TTY )) && printf "\e[?25h"
+  rm -rf "$TMPDIR_MH"
+}
+trap cleanup EXIT INT TERM
+
+# Run a command behind a live braille spinner (TTY only)
+run_with_spinner() {
+  local snum="$1" total="$2" label="$3" outfile="$4"
+  shift 4
+  local start_s=$SECONDS
+
+  if (( IS_TTY )); then
+    local frames=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
+    printf "\e[?25l"
+    "$@" >"$outfile" 2>/dev/null &
+    local cmd_pid=$!
+    local i=1
+    while kill -0 "$cmd_pid" 2>/dev/null; do
+      printf "\r\e[K${C_CYAN}[%d/%d]${C_RESET} ${C_DIM}%s${C_RESET} %s" "$snum" "$total" "${frames[$i]}" "$label"
+      i=$(( (i % ${#frames[@]}) + 1 ))
+      sleep 0.08
+    done
+    wait "$cmd_pid" 2>/dev/null
+    local rc=$?
+    local elapsed=$(( SECONDS - start_s ))
+    printf "\r\e[K${C_GREEN}✓${C_RESET} ${C_DIM}[%d/%d] %s (%ds)${C_RESET}\n" "$snum" "$total" "$label" "$elapsed"
+    printf "\e[?25h"
+    return $rc
+  else
+    "$@" >"$outfile" 2>/dev/null
+    return $?
+  fi
+}
+
+# Human-readable formatter from KB
+fmt_kb() {
+  awk -v k="$1" 'BEGIN {
+    if (k >= 1048576) printf "%.1fG", k/1048576;
+    else if (k >= 1024) printf "%.0fM", k/1024;
+    else printf "%dK", k;
+  }'
+}
+
+# Proportional bar (width 18) — reset color before gray empty track
+make_bar() {
+  local val="$1" max="$2" color="$3" width=18
+  (( max <= 0 )) && max=1
+  local filled=$(( val * width / max ))
+  (( filled > width )) && filled=$width
+  (( filled < 1 && val > 0 )) && filled=1
+  local empty=$(( width - filled ))
+  local fstr="" estr=""
+  (( filled > 0 )) && fstr="$(printf '█%.0s' {1..$filled})"
+  (( empty > 0 )) && estr="$(printf '░%.0s' {1..$empty})"
+  printf "${color}%s${C_RESET}${C_BORDER}%s${C_RESET}" "$fstr" "$estr"
+}
+
+CARD_W=60
+BAR_LINE="$(printf '─%.0s' {1..$CARD_W})"
+
+card_header() {
+  printf "\n${C_BORDER}╭─${C_RESET} ${C_BOLD}${C_CYAN}%s${C_RESET}\n" "$1"
+}
+card_line() { printf "${C_BORDER}│${C_RESET}  %s\n" "$1"; }
+card_end()  { printf "${C_BORDER}╰%s${C_RESET}\n" "$BAR_LINE"; }
+
+# Header Banner (exact width matching cards)
+host_name="$(scutil --get ComputerName 2>/dev/null || hostname -s)"
+os_ver="$(sw_vers -productVersion)"
+arch_name="$(uname -m)"
+subtitle="${host_name} · macOS ${os_ver} (${arch_name})"
+banner_title="mac-hygiene  "
+inner_w=$(( CARD_W - 1 ))
+used_len=$(( ${#banner_title} + ${#subtitle} ))
+pad_len=$(( inner_w - used_len - 2 ))
+(( pad_len < 1 )) && pad_len=1
+pad_str="$(printf ' %.0s' {1..$pad_len})"
+hrule="$(printf '━%.0s' {1..$inner_w})"
+
+printf "${C_CYAN}┏%s┓${C_RESET}\n" "$hrule"
+printf "${C_CYAN}┃${C_RESET}  ${C_BOLD}mac-hygiene${C_RESET}  ${C_DIM}%s${C_RESET}%s${C_CYAN}┃${C_RESET}\n" "$subtitle" "$pad_str"
+printf "${C_CYAN}┗%s┛${C_RESET}\n\n" "$hrule"
+
+TOTAL_STEPS=4
+(( SKIP_BREW )) && TOTAL_STEPS=3
+
+# Phase 1: Disk & Trash
+disk_out="$TMPDIR_MH/disk.txt"
+run_with_spinner 1 "$TOTAL_STEPS" "Checking disk & trash..." "$disk_out" \
+  zsh -c 'df -k / | awk "NR==2 {print \$2, \$4}"; du -sk "$HOME/.Trash" 2>/dev/null | awk "{print \$1}" || echo 0'
+
+# Phase 2: Caches
+cache_paths=(
+  "$HOME/.cache/lm-studio"
+  "$HOME/Library/Caches/Google"
+  "$HOME/.colima"
+  "$HOME/.ollama"
+  "$HOME/.cache/uv"
+  "$HOME/Library/Caches/com.spotify.client"
+  "$HOME/Library/Caches/pypoetry"
+  "$HOME/Library/Caches/pnpm"
+  "$HOME/Library/Caches/colima"
+  "$HOME/.npm"
+  "$HOME/Library/Caches/Homebrew"
+  "$HOME/Library/Caches/Firefox"
+  "$HOME/Library/Caches/ms-playwright-go"
+)
+existing_caches=()
+for p in "${cache_paths[@]}"; do [[ -e "$p" ]] && existing_caches+=("$p"); done
+
+caches_out="$TMPDIR_MH/caches.txt"
+if (( ${#existing_caches[@]} > 0 )); then
+  run_with_spinner 2 "$TOTAL_STEPS" "Scanning ${#existing_caches[@]} cache directories..." "$caches_out" \
+    zsh -c 'du -sk "$@" 2>/dev/null | sort -rn' _ "${existing_caches[@]}"
+else
+  : > "$caches_out"
+fi
+
+# Phase 3: Environment & toolchains (portable conda detection + uv python list)
+env_out="$TMPDIR_MH/env.txt"
+run_with_spinner 3 "$TOTAL_STEPS" "Inspecting apps, agents & toolchains..." "$env_out" \
+  zsh -c '
+    setopt null_glob
+    dupes=(/Applications/*\ [2-9].app)
+    echo "DUPES=${#dupes[@]}"
+    for d in "${dupes[@]}"; do echo "DUPE_APP=$d"; done
+    agents=("$HOME/Library/LaunchAgents/"*.plist)
+    echo "AGENT_COUNT=${#agents[@]}"
+    for a in "${agents[@]}"; do echo "AGENT=${a:t}"; done
+    if (( $+commands[uv] )); then
+      echo "UV=$(uv --version 2>/dev/null | awk "{print \$2}")"
+      uv python list --only-installed 2>/dev/null | awk "{print \"UV_PY=\" \$1 \"  \" \$2}"
+    fi
+    (( $+commands[poetry] )) && echo "POETRY=$(poetry --version 2>/dev/null | awk "{print \$3}" | tr -d ")")"
+    (( $+commands[node] )) && echo "NODE=$(node --version 2>/dev/null)"
+    (( $+commands[npm] )) && echo "NPM=$(npm --version 2>/dev/null)"
+    # Dynamic conda detection (PATH first, then common Homebrew/Miniforge locations)
+    conda_bin=""
+    if (( $+commands[conda] )); then
+      conda_bin="${commands[conda]}"
+    else
+      for cand in \
+        /opt/homebrew/anaconda3/bin/conda \
+        /opt/homebrew/Caskroom/miniconda/base/bin/conda \
+        /opt/homebrew/Caskroom/miniforge/base/bin/conda \
+        "$HOME/miniforge3/bin/conda" \
+        "$HOME/miniconda3/bin/conda" \
+        "$HOME/anaconda3/bin/conda"; do
+        if [[ -x "$cand" ]]; then
+          conda_bin="$cand"
+          break
+        fi
+      done
+    fi
+    if [[ -n "$conda_bin" ]]; then
+      echo "CONDA_BIN=$conda_bin"
+      echo "CONDA_VER=$($conda_bin --version 2>/dev/null | awk "{print \$2}")"
+    fi
+  '
+
+# Phase 4: Homebrew (optional)
+brew_out="$TMPDIR_MH/brew.txt"
+if (( ! SKIP_BREW )) && (( $+commands[brew] )); then
+  run_with_spinner 4 "$TOTAL_STEPS" "Checking Homebrew updates..." "$brew_out" \
+    brew outdated --verbose
+else
+  : > "$brew_out"
+fi
+
+# --- Render Cards ---
+
+# Card 1: Disk & Trash (accurate APFS container usage: (total - avail) / total)
+read -r total_kb avail_kb < <(sed -n '1p' "$disk_out")
+trash_kb="$(sed -n '2p' "$disk_out")"
+[[ -z "$trash_kb" ]] && trash_kb=0
+used_kb=$(( total_kb - avail_kb ))
+pct_num=$(( total_kb > 0 ? used_kb * 100 / total_kb : 0 ))
+total_h="$(fmt_kb "$total_kb")"
+avail_h="$(fmt_kb "$avail_kb")"
+trash_h="$(fmt_kb "$trash_kb")"
+
+dcolor="$C_GREEN"
+(( pct_num >= 75 )) && dcolor="$C_YELLOW"
+(( pct_num >= 90 )) && dcolor="$C_RED"
+
+card_header "Disk & Trash"
+card_line "$(make_bar "$pct_num" 100 "$dcolor")  ${dcolor}${pct_num}%${C_RESET} used  ${C_DIM}(${avail_h} free / ${total_h})${C_RESET}"
+if (( trash_kb == 0 )); then
+  card_line "${C_GREEN}✓${C_RESET} Trash is empty"
+elif (( trash_kb >= 1048576 )); then
+  card_line "${C_RED}✗${C_RESET} Trash: ${trash_h}"
+else
+  card_line "${C_YELLOW}!${C_RESET} Trash: ${trash_h}"
+fi
+card_end
+
+# Card 2: Top Caches
+card_header "Top Caches"
+if [[ -s "$caches_out" ]]; then
+  cache_lines=("${(@f)$(<"$caches_out")}")
+  max_kb="${cache_lines[1]%%[[:space:]]*}"
+  sum_kb=0
+  for entry in "${cache_lines[@]}"; do
+    kb="${entry%%[[:space:]]*}"
+    p="${entry#*[[:space:]]}"
+    (( sum_kb += kb ))
+    human="$(fmt_kb "$kb")"
+    label="${p/#$HOME/~}"
+    bcolor="$C_GREEN"
+    (( kb >= 1048576 )) && bcolor="$C_YELLOW"
+    (( kb >= 5242880 )) && bcolor="$C_RED"
+    card_line "$(make_bar "$kb" "$max_kb" "$bcolor")  $(printf '%6s' "$human")  ${label}"
+  done
+  card_line "${C_BORDER}$(printf '─%.0s' {1..54})${C_RESET}"
+  card_line "$(printf '%-18s' 'Total tracked')  ${C_BOLD}$(printf '%6s' "$(fmt_kb "$sum_kb")")${C_RESET}"
+else
+  card_line "${C_GREEN}✓${C_RESET} No tracked cache directories found"
+fi
+card_end
+
+# Card 3: Environment & Toolchains
+dupes=0
+dupe_apps=()
+agent_count=0
+agents=()
+uv_ver="" poetry_ver="" node_ver="" npm_ver="" conda_bin="" conda_ver=""
+uv_pys=()
+while IFS='=' read -r k v; do
+  case "$k" in
+    DUPES) dupes="$v" ;;
+    DUPE_APP) dupe_apps+=("$v") ;;
+    AGENT_COUNT) agent_count="$v" ;;
+    AGENT) agents+=("$v") ;;
+    UV) uv_ver="$v" ;;
+    UV_PY) uv_pys+=("$v") ;;
+    POETRY) poetry_ver="$v" ;;
+    NODE) node_ver="$v" ;;
+    NPM) npm_ver="$v" ;;
+    CONDA_BIN) conda_bin="$v" ;;
+    CONDA_VER) conda_ver="$v" ;;
+  esac
+done < "$env_out"
+
+card_header "Environment & Toolchains"
+if (( dupes == 0 )); then
+  card_line "${C_GREEN}✓${C_RESET} No duplicate app bundles in /Applications"
+else
+  card_line "${C_YELLOW}!${C_RESET} Duplicate app bundles (${dupes}):"
+  for d in "${dupe_apps[@]}"; do
+    card_line "    ${C_DIM}${d}${C_RESET}"
+  done
+fi
+if (( agent_count > 0 )); then
+  card_line "${C_MAGENTA}•${C_RESET} LaunchAgents (${agent_count}):"
+  for a in "${agents[@]}"; do
+    card_line "    ${C_DIM}${a}${C_RESET}"
+  done
+else
+  card_line "${C_GREEN}✓${C_RESET} No custom user LaunchAgents"
+fi
+if [[ -n "$uv_ver" ]]; then
+  card_line "${C_GREEN}✓${C_RESET} uv ${uv_ver}"
+  if (( ${#uv_pys[@]} > 0 )); then
+    # Deduplicate/compact display of installed uv python interpreters
+    for py in "${uv_pys[@]}"; do
+      card_line "    ${C_DIM}${py%% *}${C_RESET}"
+    done | awk '!seen[$0]++'
+  fi
+fi
+[[ -n "$poetry_ver" ]] && card_line "${C_GREEN}✓${C_RESET} poetry ${poetry_ver}"
+[[ -n "$node_ver" ]] && card_line "${C_GREEN}✓${C_RESET} node ${node_ver} · npm ${npm_ver:-?}"
+if [[ -n "$conda_bin" ]]; then
+  card_line "${C_YELLOW}!${C_RESET} conda ${conda_ver:-?} ${C_DIM}(${conda_bin})${C_RESET}"
+fi
+card_end
+
+# Card 4: Homebrew (when enabled)
+if (( ! SKIP_BREW )) && (( $+commands[brew] )); then
+  card_header "Homebrew"
+  if [[ -s "$brew_out" ]]; then
+    count="$(wc -l < "$brew_out" | tr -d ' ')"
+    card_line "${C_YELLOW}!${C_RESET} ${count} outdated package(s):"
+    while read -r line; do
+      card_line "    ${line}"
+    done < "$brew_out"
+  else
+    card_line "${C_GREEN}✓${C_RESET} All formulae & casks up to date"
+  fi
+  card_end
+fi
+
+printf "\n${C_GREEN}${C_BOLD}Done.${C_RESET} ${C_DIM}(read-only — nothing was modified)${C_RESET}\n"

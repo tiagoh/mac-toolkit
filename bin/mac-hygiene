@@ -4,16 +4,19 @@
 setopt local_options null_glob pipe_fail no_monitor no_bg_nice
 
 SKIP_BREW=0
+PY_ONLY=0
 for arg in "$@"; do
   case "$arg" in
     --no-brew) SKIP_BREW=1 ;;
+    --py) PY_ONLY=1; SKIP_BREW=1 ;;
     -h|--help)
-      print "Usage: mac-hygiene [--no-brew]"
+      print "Usage: mac-hygiene [--py] [--no-brew]"
       print ""
       print "Read-only dashboard covering disk usage, Trash, large caches,"
       print "duplicate apps, user LaunchAgents, Python/Node toolchains, and Homebrew."
       print ""
       print "Options:"
+      print "  --py        Instant toolchain-only view (skips disk, caches & Homebrew)"
       print "  --no-brew   Skip 'brew outdated --verbose' (fast / offline mode)"
       print "  -h, --help  Show this help message"
       exit 0
@@ -137,82 +140,109 @@ printf "${C_CYAN}┗%s┛${C_RESET}\n\n" "$hrule"
 TOTAL_STEPS=4
 (( SKIP_BREW )) && TOTAL_STEPS=3
 
-# Phase 1: Disk & Trash
 disk_out="$TMPDIR_MH/disk.txt"
-run_with_spinner 1 "$TOTAL_STEPS" "Checking disk & trash..." "$disk_out" \
-  zsh -c 'df -k / | awk "NR==2 {print \$2, \$4}"; du -sk "$HOME/.Trash" 2>/dev/null | awk "{print \$1}" || echo 0'
-
-# Phase 2: Caches
-cache_paths=(
-  "$HOME/.cache/lm-studio"
-  "$HOME/Library/Caches/Google"
-  "$HOME/.colima"
-  "$HOME/.ollama"
-  "$HOME/.cache/uv"
-  "$HOME/Library/Caches/com.spotify.client"
-  "$HOME/Library/Caches/pypoetry"
-  "$HOME/Library/Caches/pnpm"
-  "$HOME/Library/Caches/colima"
-  "$HOME/.npm"
-  "$HOME/Library/Caches/Homebrew"
-  "$HOME/Library/Caches/Firefox"
-  "$HOME/Library/Caches/ms-playwright-go"
-)
-existing_caches=()
-for p in "${cache_paths[@]}"; do [[ -e "$p" ]] && existing_caches+=("$p"); done
-
 caches_out="$TMPDIR_MH/caches.txt"
-if (( ${#existing_caches[@]} > 0 )); then
-  run_with_spinner 2 "$TOTAL_STEPS" "Scanning ${#existing_caches[@]} cache directories..." "$caches_out" \
-    zsh -c 'du -sk "$@" 2>/dev/null | sort -rn' _ "${existing_caches[@]}"
-else
-  : > "$caches_out"
+env_out="$TMPDIR_MH/env.txt"
+brew_out="$TMPDIR_MH/brew.txt"
+
+if (( ! PY_ONLY )); then
+  # Phase 1: Disk & Trash
+  run_with_spinner 1 "$TOTAL_STEPS" "Checking disk & trash..." "$disk_out" \
+    zsh -c 'df -k / | awk "NR==2 {print \$2, \$4}"; du -sk "$HOME/.Trash" 2>/dev/null | awk "{print \$1}" || echo 0'
+
+  # Phase 2: Caches
+  cache_paths=(
+    "$HOME/.cache/lm-studio"
+    "$HOME/Library/Caches/Google"
+    "$HOME/.colima"
+    "$HOME/.ollama"
+    "$HOME/.cache/uv"
+    "$HOME/Library/Caches/com.spotify.client"
+    "$HOME/Library/Caches/pypoetry"
+    "$HOME/Library/Caches/pnpm"
+    "$HOME/Library/Caches/colima"
+    "$HOME/.npm"
+    "$HOME/Library/Caches/Homebrew"
+    "$HOME/Library/Caches/Firefox"
+    "$HOME/Library/Caches/ms-playwright-go"
+  )
+  existing_caches=()
+  for p in "${cache_paths[@]}"; do [[ -e "$p" ]] && existing_caches+=("$p"); done
+
+  if (( ${#existing_caches[@]} > 0 )); then
+    run_with_spinner 2 "$TOTAL_STEPS" "Scanning ${#existing_caches[@]} cache directories..." "$caches_out" \
+      zsh -c 'du -sk "$@" 2>/dev/null | sort -rn' _ "${existing_caches[@]}"
+  else
+    : > "$caches_out"
+  fi
 fi
 
-# Phase 3: Environment & toolchains (portable conda detection + uv python list)
-env_out="$TMPDIR_MH/env.txt"
-run_with_spinner 3 "$TOTAL_STEPS" "Inspecting apps, agents & toolchains..." "$env_out" \
-  zsh -c '
-    setopt null_glob
-    dupes=(/Applications/*\ [2-9].app)
+# Collect environment & toolchain details (instant in --py mode)
+collect_env() {
+  setopt local_options null_glob
+  if (( ! PY_ONLY )); then
+    local dupes=(/Applications/*\ [2-9].app)
     echo "DUPES=${#dupes[@]}"
     for d in "${dupes[@]}"; do echo "DUPE_APP=$d"; done
-    agents=("$HOME/Library/LaunchAgents/"*.plist)
+    local agents=("$HOME/Library/LaunchAgents/"*.plist)
     echo "AGENT_COUNT=${#agents[@]}"
     for a in "${agents[@]}"; do echo "AGENT=${a:t}"; done
-    if (( $+commands[uv] )); then
-      echo "UV=$(uv --version 2>/dev/null | awk "{print \$2}")"
-      uv python list --only-installed 2>/dev/null | awk "{print \"UV_PY=\" \$1 \"  \" \$2}"
-    fi
-    (( $+commands[poetry] )) && echo "POETRY=$(poetry --version 2>/dev/null | awk "{print \$3}" | tr -d ")")"
-    (( $+commands[node] )) && echo "NODE=$(node --version 2>/dev/null)"
-    (( $+commands[npm] )) && echo "NPM=$(npm --version 2>/dev/null)"
-    # Dynamic conda detection (PATH first, then common Homebrew/Miniforge locations)
-    conda_bin=""
-    if (( $+commands[conda] )); then
-      conda_bin="${commands[conda]}"
-    else
-      for cand in \
-        /opt/homebrew/anaconda3/bin/conda \
-        /opt/homebrew/Caskroom/miniconda/base/bin/conda \
-        /opt/homebrew/Caskroom/miniforge/base/bin/conda \
-        "$HOME/miniforge3/bin/conda" \
-        "$HOME/miniconda3/bin/conda" \
-        "$HOME/anaconda3/bin/conda"; do
-        if [[ -x "$cand" ]]; then
-          conda_bin="$cand"
-          break
-        fi
-      done
-    fi
-    if [[ -n "$conda_bin" ]]; then
-      echo "CONDA_BIN=$conda_bin"
-      echo "CONDA_VER=$($conda_bin --version 2>/dev/null | awk "{print \$2}")"
-    fi
-  '
+  fi
+  if (( $+commands[python] )); then
+    echo "PY_LABEL=python"
+    echo "PY_BIN=${commands[python]}"
+    echo "PY_VER=$(python --version 2>&1)"
+  elif (( $+commands[python3] )); then
+    echo "PY_LABEL=python3"
+    echo "PY_BIN=${commands[python3]}"
+    echo "PY_VER=$(python3 --version 2>&1)"
+  fi
+  if (( $+commands[pip] )); then
+    echo "PIP_LABEL=pip"
+    echo "PIP_BIN=${commands[pip]}"
+  elif (( $+commands[pip3] )); then
+    echo "PIP_LABEL=pip3"
+    echo "PIP_BIN=${commands[pip3]}"
+  fi
+  if (( $+commands[uv] )); then
+    echo "UV=$(uv --version 2>/dev/null | awk '{print $2}')"
+    uv python list --only-installed 2>/dev/null | awk '{print "UV_PY=" $1 "  " $2}'
+  fi
+  (( $+commands[poetry] )) && echo "POETRY=$(poetry --version 2>/dev/null | awk '{print $3}' | tr -d ')')"
+  (( $+commands[node] )) && echo "NODE=$(node --version 2>/dev/null)"
+  (( $+commands[npm] )) && echo "NPM=$(npm --version 2>/dev/null)"
+  # Dynamic conda detection (PATH first, then common Homebrew/Miniforge locations)
+  local conda_bin=""
+  if (( $+commands[conda] )); then
+    conda_bin="${commands[conda]}"
+  else
+    local cand
+    for cand in \
+      /opt/homebrew/anaconda3/bin/conda \
+      /opt/homebrew/Caskroom/miniconda/base/bin/conda \
+      /opt/homebrew/Caskroom/miniforge/base/bin/conda \
+      "$HOME/miniforge3/bin/conda" \
+      "$HOME/miniconda3/bin/conda" \
+      "$HOME/anaconda3/bin/conda"; do
+      if [[ -x "$cand" ]]; then
+        conda_bin="$cand"
+        break
+      fi
+    done
+  fi
+  if [[ -n "$conda_bin" ]]; then
+    echo "CONDA_BIN=$conda_bin"
+    echo "CONDA_VER=$("$conda_bin" --version 2>/dev/null | awk '{print $2}')"
+  fi
+}
+
+if (( PY_ONLY )); then
+  collect_env > "$env_out" 2>/dev/null
+else
+  run_with_spinner 3 "$TOTAL_STEPS" "Inspecting apps, agents & toolchains..." "$env_out" collect_env
+fi
 
 # Phase 4: Homebrew (optional)
-brew_out="$TMPDIR_MH/brew.txt"
 if (( ! SKIP_BREW )) && (( $+commands[brew] )); then
   run_with_spinner 4 "$TOTAL_STEPS" "Checking Homebrew updates..." "$brew_out" \
     brew outdated --verbose
@@ -222,60 +252,63 @@ fi
 
 # --- Render Cards ---
 
-# Card 1: Disk & Trash (accurate APFS container usage: (total - avail) / total)
-read -r total_kb avail_kb < <(sed -n '1p' "$disk_out")
-trash_kb="$(sed -n '2p' "$disk_out")"
-[[ -z "$trash_kb" ]] && trash_kb=0
-used_kb=$(( total_kb - avail_kb ))
-pct_num=$(( total_kb > 0 ? used_kb * 100 / total_kb : 0 ))
-total_h="$(fmt_kb "$total_kb")"
-avail_h="$(fmt_kb "$avail_kb")"
-trash_h="$(fmt_kb "$trash_kb")"
+if (( ! PY_ONLY )); then
+  # Card 1: Disk & Trash (accurate APFS container usage: (total - avail) / total)
+  read -r total_kb avail_kb < <(sed -n '1p' "$disk_out")
+  trash_kb="$(sed -n '2p' "$disk_out")"
+  [[ -z "$trash_kb" ]] && trash_kb=0
+  used_kb=$(( total_kb - avail_kb ))
+  pct_num=$(( total_kb > 0 ? used_kb * 100 / total_kb : 0 ))
+  total_h="$(fmt_kb "$total_kb")"
+  avail_h="$(fmt_kb "$avail_kb")"
+  trash_h="$(fmt_kb "$trash_kb")"
 
-dcolor="$C_GREEN"
-(( pct_num >= 75 )) && dcolor="$C_YELLOW"
-(( pct_num >= 90 )) && dcolor="$C_RED"
+  dcolor="$C_GREEN"
+  (( pct_num >= 75 )) && dcolor="$C_YELLOW"
+  (( pct_num >= 90 )) && dcolor="$C_RED"
 
-card_header "Disk & Trash"
-card_line "$(make_bar "$pct_num" 100 "$dcolor")  ${dcolor}${pct_num}%${C_RESET} used  ${C_DIM}(${avail_h} free / ${total_h})${C_RESET}"
-if (( trash_kb == 0 )); then
-  card_line "${C_GREEN}✓${C_RESET} Trash is empty"
-elif (( trash_kb >= 1048576 )); then
-  card_line "${C_RED}✗${C_RESET} Trash: ${trash_h}"
-else
-  card_line "${C_YELLOW}!${C_RESET} Trash: ${trash_h}"
+  card_header "Disk & Trash"
+  card_line "$(make_bar "$pct_num" 100 "$dcolor")  ${dcolor}${pct_num}%${C_RESET} used  ${C_DIM}(${avail_h} free / ${total_h})${C_RESET}"
+  if (( trash_kb == 0 )); then
+    card_line "${C_GREEN}✓${C_RESET} Trash is empty"
+  elif (( trash_kb >= 1048576 )); then
+    card_line "${C_RED}✗${C_RESET} Trash: ${trash_h}"
+  else
+    card_line "${C_YELLOW}!${C_RESET} Trash: ${trash_h}"
+  fi
+  card_end
+
+  # Card 2: Top Caches
+  card_header "Top Caches"
+  if [[ -s "$caches_out" ]]; then
+    cache_lines=("${(@f)$(<"$caches_out")}")
+    max_kb="${cache_lines[1]%%[[:space:]]*}"
+    sum_kb=0
+    for entry in "${cache_lines[@]}"; do
+      kb="${entry%%[[:space:]]*}"
+      p="${entry#*[[:space:]]}"
+      (( sum_kb += kb ))
+      human="$(fmt_kb "$kb")"
+      label="${p/#$HOME/~}"
+      bcolor="$C_GREEN"
+      (( kb >= 1048576 )) && bcolor="$C_YELLOW"
+      (( kb >= 5242880 )) && bcolor="$C_RED"
+      card_line "$(make_bar "$kb" "$max_kb" "$bcolor")  $(printf '%6s' "$human")  ${label}"
+    done
+    card_line "${C_BORDER}$(printf '─%.0s' {1..54})${C_RESET}"
+    card_line "$(printf '%-18s' 'Total tracked')  ${C_BOLD}$(printf '%6s' "$(fmt_kb "$sum_kb")")${C_RESET}"
+  else
+    card_line "${C_GREEN}✓${C_RESET} No tracked cache directories found"
+  fi
+  card_end
 fi
-card_end
-
-# Card 2: Top Caches
-card_header "Top Caches"
-if [[ -s "$caches_out" ]]; then
-  cache_lines=("${(@f)$(<"$caches_out")}")
-  max_kb="${cache_lines[1]%%[[:space:]]*}"
-  sum_kb=0
-  for entry in "${cache_lines[@]}"; do
-    kb="${entry%%[[:space:]]*}"
-    p="${entry#*[[:space:]]}"
-    (( sum_kb += kb ))
-    human="$(fmt_kb "$kb")"
-    label="${p/#$HOME/~}"
-    bcolor="$C_GREEN"
-    (( kb >= 1048576 )) && bcolor="$C_YELLOW"
-    (( kb >= 5242880 )) && bcolor="$C_RED"
-    card_line "$(make_bar "$kb" "$max_kb" "$bcolor")  $(printf '%6s' "$human")  ${label}"
-  done
-  card_line "${C_BORDER}$(printf '─%.0s' {1..54})${C_RESET}"
-  card_line "$(printf '%-18s' 'Total tracked')  ${C_BOLD}$(printf '%6s' "$(fmt_kb "$sum_kb")")${C_RESET}"
-else
-  card_line "${C_GREEN}✓${C_RESET} No tracked cache directories found"
-fi
-card_end
 
 # Card 3: Environment & Toolchains
 dupes=0
 dupe_apps=()
 agent_count=0
 agents=()
+py_label="" py_bin="" py_ver="" pip_label="" pip_bin=""
 uv_ver="" poetry_ver="" node_ver="" npm_ver="" conda_bin="" conda_ver=""
 uv_pys=()
 while IFS='=' read -r k v; do
@@ -284,6 +317,11 @@ while IFS='=' read -r k v; do
     DUPE_APP) dupe_apps+=("$v") ;;
     AGENT_COUNT) agent_count="$v" ;;
     AGENT) agents+=("$v") ;;
+    PY_LABEL) py_label="$v" ;;
+    PY_BIN) py_bin="$v" ;;
+    PY_VER) py_ver="$v" ;;
+    PIP_LABEL) pip_label="$v" ;;
+    PIP_BIN) pip_bin="$v" ;;
     UV) uv_ver="$v" ;;
     UV_PY) uv_pys+=("$v") ;;
     POETRY) poetry_ver="$v" ;;
@@ -294,27 +332,45 @@ while IFS='=' read -r k v; do
   esac
 done < "$env_out"
 
-card_header "Environment & Toolchains"
-if (( dupes == 0 )); then
-  card_line "${C_GREEN}✓${C_RESET} No duplicate app bundles in /Applications"
+if (( PY_ONLY )); then
+  card_header "Toolchains (Python & Node)"
 else
-  card_line "${C_YELLOW}!${C_RESET} Duplicate app bundles (${dupes}):"
-  for d in "${dupe_apps[@]}"; do
-    card_line "    ${C_DIM}${d}${C_RESET}"
-  done
+  card_header "Environment & Toolchains"
+  if (( dupes == 0 )); then
+    card_line "${C_GREEN}✓${C_RESET} No duplicate app bundles in /Applications"
+  else
+    card_line "${C_YELLOW}!${C_RESET} Duplicate app bundles (${dupes}):"
+    for d in "${dupe_apps[@]}"; do
+      card_line "    ${C_DIM}${d}${C_RESET}"
+    done
+  fi
+  if (( agent_count > 0 )); then
+    card_line "${C_MAGENTA}•${C_RESET} LaunchAgents (${agent_count}):"
+    for a in "${agents[@]}"; do
+      card_line "    ${C_DIM}${a}${C_RESET}"
+    done
+  else
+    card_line "${C_GREEN}✓${C_RESET} No custom user LaunchAgents"
+  fi
+  card_line "${C_BORDER}$(printf '─%.0s' {1..54})${C_RESET}"
 fi
-if (( agent_count > 0 )); then
-  card_line "${C_MAGENTA}•${C_RESET} LaunchAgents (${agent_count}):"
-  for a in "${agents[@]}"; do
-    card_line "    ${C_DIM}${a}${C_RESET}"
-  done
+
+# Active envs
+if [[ -n "${CONDA_DEFAULT_ENV:-}" ]]; then
+  card_line "${C_CYAN}•${C_RESET} active conda: ${C_BOLD}${CONDA_DEFAULT_ENV}${C_RESET}"
 else
-  card_line "${C_GREEN}✓${C_RESET} No custom user LaunchAgents"
+  card_line "${C_DIM}• active conda: <none>${C_RESET}"
 fi
+if [[ -n "${VIRTUAL_ENV:-}" ]]; then
+  card_line "${C_CYAN}•${C_RESET} active venv:  ${C_BOLD}${VIRTUAL_ENV/#$HOME/~}${C_RESET}"
+else
+  card_line "${C_DIM}• active venv:  <none>${C_RESET}"
+fi
+[[ -n "$py_bin" ]] && card_line "${C_GREEN}✓${C_RESET} ${py_label}: ${py_ver} ${C_DIM}(${py_bin})${C_RESET}"
+[[ -n "$pip_bin" ]] && card_line "${C_GREEN}✓${C_RESET} ${pip_label}: ${C_DIM}${pip_bin}${C_RESET}"
 if [[ -n "$uv_ver" ]]; then
   card_line "${C_GREEN}✓${C_RESET} uv ${uv_ver}"
   if (( ${#uv_pys[@]} > 0 )); then
-    # Deduplicate/compact display of installed uv python interpreters
     for py in "${uv_pys[@]}"; do
       card_line "    ${C_DIM}${py%% *}${C_RESET}"
     done | awk '!seen[$0]++'

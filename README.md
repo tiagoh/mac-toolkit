@@ -2,38 +2,126 @@
 
 Portable, zero-dependency CLI utilities for inspecting and maintaining macOS developer machines.
 
-## Tools
+Requires only macOS's built-in `zsh`—no external packages to install. Colors automatically turn on in interactive terminals, turn off when piped, and respect `NO_COLOR=1`.
 
-| Command | Description |
-|---|---|
-| `mac-hygiene` | Read-only dashboard by default with disk usage (accurate APFS container math), Trash, largest dev/AI/app caches with proportional bars, duplicate `/Applications` bundles, user `LaunchAgents`, active Conda/venv & Python/Node toolchains (`python`, `pip`, `uv`, `poetry`, dynamic `conda`, `node`/`npm`), and Homebrew updates. Includes `--venvs` scanner and interactive `--clean` mode. |
+---
 
-## Install
+## Install (new or home Mac)
 
 ```bash
+git clone https://github.com/tiagoh/mac-toolkit.git
+cd mac-toolkit
 ./install.sh
 ```
 
-This symlinks everything in `bin/` into `~/.local/bin` (pass a custom path as the first argument if preferred). Make sure `~/.local/bin` is on your `PATH`:
+`install.sh` safely symlinks everything in `bin/` into `~/.local/bin` (pass a custom directory as the first argument if you prefer). Make sure `~/.local/bin` is on your `PATH`:
 
 ```zsh
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-## Usage
+---
+
+## `mac-hygiene`
+
+A single unified command for Mac health, disk/cache visibility, Python/Node toolchain inspection, virtual environment auditing, and optional safe cleanup.
 
 ```bash
-mac-hygiene                    # Full read-only report (includes Homebrew outdated check)
-mac-hygiene --py               # Instant Python/Node toolchain-only view
-mac-hygiene --no-brew          # Fast / offline full report
-mac-hygiene --venvs            # Scan ~/code-playground (+ ~/caveman-agent) for .venv / venv
-mac-hygiene --venvs ~/projects # Scan a custom directory for virtual environments
-mac-hygiene --clean --dry-run  # Preview eligible safe cache cleanups
-mac-hygiene --clean            # Interactive [y/N] cleanup (uv, poetry, pnpm, npm, brew, Trash)
-NO_COLOR=1 mac-hygiene         # Disable ANSI colors
+mac-hygiene --help   # or: mac-hygiene -h / mac-hygiene help
 ```
 
-## Notes & Roadmap
+### Quick Reference
 
-- **Default is strictly read-only:** `mac-hygiene` never deletes or modifies files unless run with `--clean` (and even then, every item requires `[y/N]` confirmation).
-- **`--clean` scope:** only rebuildable package caches (`uv`, `poetry`, `pnpm`, `npm`, `brew`) and `~/.Trash`. Browser caches, Spotify, LM Studio/Ollama models, and Colima VMs are never touched.
+| Command | Mode | Modifies files? |
+|---|---|---|
+| `mac-hygiene` | Full dashboard (disk, Trash, caches, apps, LaunchAgents, toolchains, Homebrew) | No |
+| `mac-hygiene --no-brew` | Full dashboard without `brew outdated --verbose` (fast / offline) | No |
+| `mac-hygiene --py` | Instant Python & Node toolchain view (replaces standalone `pyinfo`) | No |
+| `mac-hygiene --venvs` | Scan `~/code-playground` (+ `~/caveman-agent`) for `.venv` / `venv` folders | No |
+| `mac-hygiene --venvs <DIR>` | Scan a specific directory for `.venv` / `venv` folders | No |
+| `mac-hygiene --clean --dry-run` | Preview eligible safe caches and sizes | No |
+| `mac-hygiene --clean` | Interactive `[y/N]` safe cache cleanup | Only what you confirm |
+
+---
+
+### Examples
+
+#### 1. Full monthly health check (read-only)
+```bash
+mac-hygiene
+```
+Displays four closed, color-coded cards:
+- **Disk & Trash** — accurate APFS container usage (`(total - avail) / total`, not macOS's misleading read-only snapshot %) and Trash size.
+- **Top Caches** — proportional bars sorted largest-first (`lm-studio`, `Google`, `colima`, `ollama`, `uv`, `spotify`, `pypoetry`, `Firefox`, `pnpm`, `ms-playwright-go`, `Homebrew`, `npm`) with color thresholds (red ≥ 5G, yellow ≥ 1G, green < 1G).
+- **Environment & Toolchains** — duplicate `/Applications` bundles, user `LaunchAgents`, active Conda/venv, default `python`/`pip`, `uv` (+ installed interpreters), `poetry`, `node`/`npm`, and dynamic `conda` detection.
+- **Homebrew** — outdated formulae and casks.
+
+#### 2. Fast offline check
+```bash
+mac-hygiene --no-brew
+```
+Skips the `brew outdated` network check.
+
+#### 3. Instant Python & Node toolchain snapshot
+```bash
+mac-hygiene --py
+```
+Skips disk, cache, and Homebrew scans (~0.1s, no spinner). Great right after `cd`-ing into a project or activating a venv/Conda env:
+- Active Conda env & active venv
+- Default `python` (or `python3`) version and full path
+- Default `pip` (or `pip3`) path
+- Installed `uv` version and `uv`-managed Python interpreters
+- `poetry`, `node`/`npm`, and dynamically detected `conda`
+
+#### 4. Find large or stale virtual environments
+```bash
+mac-hygiene --venvs              # scans ~/code-playground (+ ~/caveman-agent)
+mac-hygiene --venvs ~/projects   # scans a custom directory
+```
+Lists every `.venv` and `venv` folder (up to depth 3) sorted by size with proportional bars and the parent project's last-modified date, plus a total count and size.
+
+#### 5. Safe cache cleanup
+Always preview first:
+```bash
+mac-hygiene --clean --dry-run
+```
+Then run interactively (prompts `[y/N]` for each item):
+```bash
+mac-hygiene --clean
+```
+
+**Eligible items (rebuildable caches & Trash only):**
+- `uv cache prune` (`~/.cache/uv`)
+- `poetry cache clear --all .` (`~/Library/Caches/pypoetry`)
+- `pnpm store prune` (`~/Library/Caches/pnpm`)
+- `npm cache clean --force` (`~/.npm`)
+- `brew cleanup --prune=all` (`~/Library/Caches/Homebrew`)
+- Empty `~/.Trash`
+
+**Never touched by `--clean`:** browser caches (`Google`, `Firefox`), Spotify, local AI models (`~/.cache/lm-studio`, `~/.ollama`), Colima VMs (`~/.colima`), or project virtual environments.
+
+---
+
+### Environment Variables
+
+| Variable | Effect |
+|---|---|
+| `NO_COLOR=1` | Disable ANSI colors |
+| `FORCE_COLOR=1` | Force ANSI colors even when output is piped |
+
+```bash
+NO_COLOR=1 mac-hygiene --no-brew
+```
+
+---
+
+## Repo Layout
+
+```text
+mac-toolkit/
+├── README.md        # Usage, examples & safety notes
+├── .gitignore
+├── install.sh       # Idempotent symlink installer -> ~/.local/bin
+└── bin/
+    └── mac-hygiene  # Unified CLI dashboard & optional safe cleaner
+```

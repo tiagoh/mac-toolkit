@@ -3,6 +3,66 @@
 # Pure zsh, zero dependencies, respects NO_COLOR and non-TTY pipes.
 setopt local_options null_glob pipe_fail no_monitor no_bg_nice
 
+# Terminal / color detection (initialized before --help so help text is styled)
+IS_TTY=0
+[[ -t 1 ]] && IS_TTY=1
+
+if (( IS_TTY )) && [[ -z "${NO_COLOR:-}" ]] || [[ "${FORCE_COLOR:-}" == "1" ]]; then
+  C_RESET=$'\e[0m'
+  C_BOLD=$'\e[1m'
+  C_DIM=$'\e[2m'
+  C_BORDER=$'\e[90m'
+  C_CYAN=$'\e[36m'
+  C_GREEN=$'\e[32m'
+  C_YELLOW=$'\e[33m'
+  C_RED=$'\e[31m'
+  C_MAGENTA=$'\e[35m'
+else
+  C_RESET='' C_BOLD='' C_DIM='' C_BORDER='' C_CYAN='' C_GREEN='' C_YELLOW='' C_RED='' C_MAGENTA=''
+fi
+
+show_help() {
+  printf "${C_BOLD}${C_CYAN}mac-hygiene${C_RESET} ${C_DIM}— macOS health, cache & Python/Node toolchain dashboard${C_RESET}\n\n"
+  printf "${C_BOLD}USAGE${C_RESET}\n"
+  printf "  mac-hygiene [OPTION]\n\n"
+  printf "${C_BOLD}MODES${C_RESET}\n"
+  printf "  ${C_GREEN}(default)${C_RESET}        Full read-only dashboard: APFS disk usage, Trash,\n"
+  printf "                   top caches, duplicate apps, LaunchAgents, toolchains,\n"
+  printf "                   and outdated Homebrew packages\n"
+  printf "  ${C_GREEN}--py${C_RESET}             Instant Python & Node toolchain view (skips disk,\n"
+  printf "                   caches & Homebrew; replaces standalone pyinfo)\n"
+  printf "  ${C_GREEN}--venvs [DIR]${C_RESET}    Scan for .venv / venv folders sorted by size with\n"
+  printf "                   last-modified dates (default: ~/code-playground\n"
+  printf "                   and ~/caveman-agent if present)\n"
+  printf "  ${C_GREEN}--clean${C_RESET}          Interactively prune safe, rebuildable caches\n"
+  printf "                   (prompts [y/N] for each item)\n\n"
+  printf "${C_BOLD}OPTIONS${C_RESET}\n"
+  printf "  ${C_GREEN}--no-brew${C_RESET}        Skip 'brew outdated --verbose' (fast / offline mode)\n"
+  printf "  ${C_GREEN}--dry-run${C_RESET}        Preview --clean actions without deleting anything\n"
+  printf "  ${C_GREEN}-h, --help, help${C_RESET} Show this help message and exit\n\n"
+  printf "${C_BOLD}EXAMPLES${C_RESET}\n"
+  printf "  ${C_DIM}# Full monthly checkup (read-only)${C_RESET}\n"
+  printf "  mac-hygiene\n\n"
+  printf "  ${C_DIM}# Fast offline checkup${C_RESET}\n"
+  printf "  mac-hygiene --no-brew\n\n"
+  printf "  ${C_DIM}# Check which Python / conda / venv is active right now${C_RESET}\n"
+  printf "  mac-hygiene --py\n\n"
+  printf "  ${C_DIM}# Find the biggest / oldest project virtualenvs${C_RESET}\n"
+  printf "  mac-hygiene --venvs\n"
+  printf "  mac-hygiene --venvs ~/projects\n\n"
+  printf "  ${C_DIM}# Preview, then interactively clean safe caches${C_RESET}\n"
+  printf "  mac-hygiene --clean --dry-run\n"
+  printf "  mac-hygiene --clean\n\n"
+  printf "${C_BOLD}ENVIRONMENT${C_RESET}\n"
+  printf "  ${C_CYAN}NO_COLOR=1${C_RESET}       Disable ANSI colors (auto-disabled when piped)\n"
+  printf "  ${C_CYAN}FORCE_COLOR=1${C_RESET}    Force ANSI colors even when piped\n\n"
+  printf "${C_BOLD}SAFETY${C_RESET}\n"
+  printf "  Read-only unless run with --clean. Even in --clean mode, only\n"
+  printf "  rebuildable caches (uv, poetry, pnpm, npm, brew) and ~/.Trash\n"
+  printf "  are eligible — browsers, Spotify, LM Studio, Ollama & Colima\n"
+  printf "  are never touched.\n"
+}
+
 SKIP_BREW=0
 PY_ONLY=0
 VENVS_MODE=0
@@ -24,23 +84,12 @@ while (( $# > 0 )); do
       ;;
     --clean) CLEAN_MODE=1; SKIP_BREW=1 ;;
     --dry-run) DRY_RUN=1 ;;
-    -h|--help)
-      print "Usage: mac-hygiene [--py] [--no-brew] [--venvs [DIR]] [--clean [--dry-run]]"
-      print ""
-      print "Read-only dashboard by default covering disk usage, Trash, large caches,"
-      print "duplicate apps, user LaunchAgents, Python/Node toolchains, and Homebrew."
-      print ""
-      print "Options:"
-      print "  --py            Instant toolchain-only view (skips disk, caches & Homebrew)"
-      print "  --no-brew       Skip 'brew outdated --verbose' (fast / offline mode)"
-      print "  --venvs [DIR]   Scan for .venv / venv folders (default: ~/code-playground)"
-      print "  --clean         Interactively prune safe, rebuildable caches (prompts [y/N])"
-      print "  --dry-run       Preview --clean actions without deleting anything"
-      print "  -h, --help      Show this help message"
+    -h|--help|help)
+      show_help
       exit 0
       ;;
     *)
-      print -u2 "mac-hygiene: unknown option: $1 (try --help)"
+      print -u2 "mac-hygiene: unknown option: $1 (run 'mac-hygiene --help')"
       exit 2
       ;;
   esac
@@ -50,24 +99,6 @@ done
 if (( DRY_RUN && ! CLEAN_MODE )); then
   print -u2 "mac-hygiene: --dry-run is only valid with --clean"
   exit 2
-fi
-
-# Terminal / color detection
-IS_TTY=0
-[[ -t 1 ]] && IS_TTY=1
-
-if (( IS_TTY )) && [[ -z "${NO_COLOR:-}" ]] || [[ "${FORCE_COLOR:-}" == "1" ]]; then
-  C_RESET=$'\e[0m'
-  C_BOLD=$'\e[1m'
-  C_DIM=$'\e[2m'
-  C_BORDER=$'\e[90m'
-  C_CYAN=$'\e[36m'
-  C_GREEN=$'\e[32m'
-  C_YELLOW=$'\e[33m'
-  C_RED=$'\e[31m'
-  C_MAGENTA=$'\e[35m'
-else
-  C_RESET='' C_BOLD='' C_DIM='' C_BORDER='' C_CYAN='' C_GREEN='' C_YELLOW='' C_RED='' C_MAGENTA=''
 fi
 
 # Temp dir & clean exit handler (always restore cursor on Ctrl-C)

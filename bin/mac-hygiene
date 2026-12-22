@@ -5,28 +5,52 @@ setopt local_options null_glob pipe_fail no_monitor no_bg_nice
 
 SKIP_BREW=0
 PY_ONLY=0
-for arg in "$@"; do
-  case "$arg" in
+VENVS_MODE=0
+VENVS_DIR=""
+CLEAN_MODE=0
+DRY_RUN=0
+
+while (( $# > 0 )); do
+  case "$1" in
     --no-brew) SKIP_BREW=1 ;;
     --py) PY_ONLY=1; SKIP_BREW=1 ;;
+    --venvs)
+      VENVS_MODE=1
+      SKIP_BREW=1
+      if (( $# > 1 )) && [[ "$2" != -* ]]; then
+        VENVS_DIR="$2"
+        shift
+      fi
+      ;;
+    --clean) CLEAN_MODE=1; SKIP_BREW=1 ;;
+    --dry-run) DRY_RUN=1 ;;
     -h|--help)
-      print "Usage: mac-hygiene [--py] [--no-brew]"
+      print "Usage: mac-hygiene [--py] [--no-brew] [--venvs [DIR]] [--clean [--dry-run]]"
       print ""
-      print "Read-only dashboard covering disk usage, Trash, large caches,"
+      print "Read-only dashboard by default covering disk usage, Trash, large caches,"
       print "duplicate apps, user LaunchAgents, Python/Node toolchains, and Homebrew."
       print ""
       print "Options:"
-      print "  --py        Instant toolchain-only view (skips disk, caches & Homebrew)"
-      print "  --no-brew   Skip 'brew outdated --verbose' (fast / offline mode)"
-      print "  -h, --help  Show this help message"
+      print "  --py            Instant toolchain-only view (skips disk, caches & Homebrew)"
+      print "  --no-brew       Skip 'brew outdated --verbose' (fast / offline mode)"
+      print "  --venvs [DIR]   Scan for .venv / venv folders (default: ~/code-playground)"
+      print "  --clean         Interactively prune safe, rebuildable caches (prompts [y/N])"
+      print "  --dry-run       Preview --clean actions without deleting anything"
+      print "  -h, --help      Show this help message"
       exit 0
       ;;
     *)
-      print -u2 "mac-hygiene: unknown option: $arg (try --help)"
+      print -u2 "mac-hygiene: unknown option: $1 (try --help)"
       exit 2
       ;;
   esac
+  shift
 done
+
+if (( DRY_RUN && ! CLEAN_MODE )); then
+  print -u2 "mac-hygiene: --dry-run is only valid with --clean"
+  exit 2
+fi
 
 # Terminal / color detection
 IS_TTY=0
@@ -177,6 +201,133 @@ printf "${C_CYAN}┏%s┓${C_RESET}\n" "$hrule"
 printf "${C_CYAN}┃${C_RESET}  ${C_BOLD}mac-hygiene${C_RESET}  ${C_DIM}%s${C_RESET}%s  ${C_CYAN}┃${C_RESET}\n" \
   "$subtitle" "$(repeat_ch ' ' "$banner_pad")"
 printf "${C_CYAN}┗%s┛${C_RESET}\n\n" "$hrule"
+
+# --- Mode: --venvs [DIR] ---
+if (( VENVS_MODE )); then
+  scan_roots=()
+  if [[ -n "$VENVS_DIR" ]]; then
+    if [[ ! -d "$VENVS_DIR" ]]; then
+      print -u2 "mac-hygiene: directory not found: $VENVS_DIR"
+      exit 1
+    fi
+    scan_roots=("${VENVS_DIR:A}")
+  else
+    [[ -d "$HOME/code-playground" ]] && scan_roots+=("$HOME/code-playground")
+    [[ -d "$HOME/caveman-agent" ]] && scan_roots+=("$HOME/caveman-agent")
+    (( ${#scan_roots[@]} == 0 )) && scan_roots=("$HOME")
+  fi
+
+  venvs_out="$TMPDIR_MH/venvs.txt"
+  run_with_spinner 1 1 "Scanning for .venv / venv folders..." "$venvs_out" \
+    zsh -c '
+      find "$@" -maxdepth 3 -type d \( -name ".venv" -o -name "venv" \) 2>/dev/null \
+        | while IFS= read -r v; do
+            kb="$(du -sk "$v" 2>/dev/null | awk "{print \$1}")"
+            [[ -z "$kb" ]] && continue
+            parent="${v:h}"
+            mt="$(stat -f "%Sm" -t "%Y-%m-%d" "$parent" 2>/dev/null || echo "unknown")"
+            printf "%s\t%s\t%s\n" "$kb" "$mt" "$v"
+          done \
+        | sort -rn
+    ' _ "${scan_roots[@]}"
+
+  card_header "Python Virtual Environments"
+  if [[ -s "$venvs_out" ]]; then
+    vlines=("${(@f)$(<"$venvs_out")}")
+    max_kb="${vlines[1]%%	*}"
+    sum_kb=0
+    for row in "${vlines[@]}"; do
+      IFS=$'\t' read -r kb mtime vpath <<< "$row"
+      (( sum_kb += kb ))
+      human="$(fmt_kb "$kb")"
+      label="${vpath/#$HOME/~}"
+      bcolor="$C_GREEN"
+      (( kb >= 307200 )) && bcolor="$C_YELLOW"
+      (( kb >= 768000 )) && bcolor="$C_RED"
+      card_line "$(make_bar "$kb" "$max_kb" "$bcolor")  $(printf '%6s' "$human")  ${C_DIM}${mtime}${C_RESET}"
+      card_line "    ${label}"
+    done
+    card_div
+    card_line "$(printf '%-18s' "${#vlines[@]} env(s) total")  ${C_BOLD}$(printf '%6s' "$(fmt_kb "$sum_kb")")${C_RESET}"
+  else
+    card_line "${C_GREEN}✓${C_RESET} No .venv or venv directories found"
+  fi
+  card_end
+  printf "\n${C_GREEN}${C_BOLD}Done.${C_RESET} ${C_DIM}(read-only — nothing was modified)${C_RESET}\n"
+  exit 0
+fi
+
+# --- Mode: --clean [--dry-run] ---
+if (( CLEAN_MODE )); then
+  typeset -a c_labels c_paths c_cmds c_sizes
+  add_clean_item() {
+    local lbl="$1" p="$2" cmd="$3"
+    [[ -e "$p" ]] || return 0
+    local kb
+    kb="$(du -sk "$p" 2>/dev/null | awk '{print $1}')"
+    [[ -z "$kb" || "$kb" == "0" ]] && return 0
+    c_labels+=("$lbl")
+    c_paths+=("$p")
+    c_cmds+=("$cmd")
+    c_sizes+=("$kb")
+  }
+
+  (( $+commands[uv] )) && add_clean_item "uv cache prune" "$HOME/.cache/uv" "uv cache prune"
+  (( $+commands[poetry] )) && add_clean_item "poetry cache clear" "$HOME/Library/Caches/pypoetry" "poetry cache clear --all ."
+  (( $+commands[pnpm] )) && add_clean_item "pnpm store prune" "$HOME/Library/Caches/pnpm" "pnpm store prune"
+  (( $+commands[npm] )) && add_clean_item "npm cache clean" "$HOME/.npm" "npm cache clean --force"
+  (( $+commands[brew] )) && add_clean_item "brew cleanup --prune=all" "$HOME/Library/Caches/Homebrew" "brew cleanup --prune=all"
+  add_clean_item "Empty ~/.Trash" "$HOME/.Trash" "find \"$HOME/.Trash\" -mindepth 1 -delete"
+
+  title="Safe Cache Cleanup"
+  (( DRY_RUN )) && title="Safe Cache Cleanup (dry run)"
+  card_header "$title"
+  if (( ${#c_labels[@]} == 0 )); then
+    card_line "${C_GREEN}✓${C_RESET} Nothing to clean — all tracked safe caches are empty"
+    card_end
+    exit 0
+  fi
+
+  total_clean_kb=0
+  for i in {1..${#c_labels[@]}}; do
+    (( total_clean_kb += c_sizes[$i] ))
+    human="$(fmt_kb "${c_sizes[$i]}")"
+    card_line "$(printf '%6s' "$human")  ${c_labels[$i]}  ${C_DIM}(${c_paths[$i]/#$HOME/~})${C_RESET}"
+  done
+  card_div
+  card_line "$(printf '%6s' "$(fmt_kb "$total_clean_kb")")  ${C_BOLD}Current size of eligible caches${C_RESET}"
+  card_end
+
+  if (( DRY_RUN )); then
+    printf "\n${C_CYAN}${C_BOLD}Dry run complete.${C_RESET} ${C_DIM}(no files were modified)${C_RESET}\n"
+    exit 0
+  fi
+
+  printf "\n${C_DIM}Only rebuildable caches & Trash are eligible (models/VMs/browsers untouched).${C_RESET}\n\n"
+  ran_any=0
+  for i in {1..${#c_labels[@]}}; do
+    human="$(fmt_kb "${c_sizes[$i]}")"
+    printf "${C_CYAN}?${C_RESET} Run ${C_BOLD}%s${C_RESET} ${C_DIM}(currently %s)${C_RESET}? [y/N] " "${c_labels[$i]}" "$human"
+    read -r reply
+    if [[ "$reply" == [yY] || "$reply" == [yY][eE][sS] ]]; then
+      ran_any=1
+      printf "  ${C_DIM}Running...${C_RESET}\n"
+      if eval "${c_cmds[$i]}"; then
+        printf "  ${C_GREEN}✓${C_RESET} Done: %s\n\n" "${c_labels[$i]}"
+      else
+        printf "  ${C_YELLOW}!${C_RESET} Finished with warnings: %s\n\n" "${c_labels[$i]}"
+      fi
+    else
+      printf "  ${C_DIM}Skipped.${C_RESET}\n"
+    fi
+  done
+  if (( ran_any )); then
+    printf "\n${C_GREEN}${C_BOLD}Cleanup complete.${C_RESET}\n"
+  else
+    printf "\n${C_DIM}Nothing selected — no changes made.${C_RESET}\n"
+  fi
+  exit 0
+fi
 
 TOTAL_STEPS=4
 (( SKIP_BREW )) && TOTAL_STEPS=3

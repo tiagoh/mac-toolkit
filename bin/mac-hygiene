@@ -111,30 +111,71 @@ make_bar() {
   printf "${color}%s${C_RESET}${C_BORDER}%s${C_RESET}" "$fstr" "$estr"
 }
 
-CARD_W=60
-BAR_LINE="$(printf '─%.0s' {1..$CARD_W})"
+# Box drawing helpers — fully closed rounded cards with ANSI-aware right borders
+term_cols="${COLUMNS:-$(tput cols 2>/dev/null || echo 76)}"
+BOX_INNER=$(( term_cols - 2 ))
+(( BOX_INNER > 74 )) && BOX_INNER=74
+(( BOX_INNER < 56 )) && BOX_INNER=56
+
+# Measure visible display length (strip ANSI CSI sequences)
+vis_len() {
+  local stripped
+  stripped="$(printf '%s' "$1" | sed $'s/\x1b\\[[0-9;]*m//g')"
+  printf '%d' "${#stripped}"
+}
+
+repeat_ch() {
+  local ch="$1" n="$2"
+  (( n <= 0 )) && return
+  printf "${ch}%.0s" {1..$n}
+}
 
 card_header() {
-  printf "\n${C_BORDER}╭─${C_RESET} ${C_BOLD}${C_CYAN}%s${C_RESET}\n" "$1"
+  local title="$1"
+  local prefix="─ ${title} "
+  local plen="${#prefix}"
+  local fill=$(( BOX_INNER - plen ))
+  (( fill < 1 )) && fill=1
+  printf "\n${C_BORDER}╭─${C_RESET} ${C_BOLD}${C_CYAN}%s${C_RESET} ${C_BORDER}%s╮${C_RESET}\n" \
+    "$title" "$(repeat_ch '─' "$fill")"
 }
-card_line() { printf "${C_BORDER}│${C_RESET}  %s\n" "$1"; }
-card_end()  { printf "${C_BORDER}╰%s${C_RESET}\n" "$BAR_LINE"; }
 
-# Header Banner (exact width matching cards)
+card_line() {
+  local content="$1"
+  local max_content=$(( BOX_INNER - 4 ))
+  local vlen="$(vis_len "$content")"
+  local pad=$(( max_content - vlen ))
+  if (( pad < 0 )); then
+    # Plain-truncate overflowing text safely so the right border stays aligned
+    local plain
+    plain="$(printf '%s' "$content" | sed $'s/\x1b\\[[0-9;]*m//g')"
+    content="${plain[1,$(( max_content - 1 ))]}…"
+    pad=0
+  fi
+  printf "${C_BORDER}│${C_RESET}  %s%s  ${C_BORDER}│${C_RESET}\n" "$content" "$(repeat_ch ' ' "$pad")"
+}
+
+card_div() {
+  printf "${C_BORDER}├%s┤${C_RESET}\n" "$(repeat_ch '─' "$BOX_INNER")"
+}
+
+card_end() {
+  printf "${C_BORDER}╰%s╯${C_RESET}\n" "$(repeat_ch '─' "$BOX_INNER")"
+}
+
+# Header Banner (exact same outer width as cards)
 host_name="$(scutil --get ComputerName 2>/dev/null || hostname -s)"
 os_ver="$(sw_vers -productVersion)"
 arch_name="$(uname -m)"
 subtitle="${host_name} · macOS ${os_ver} (${arch_name})"
-banner_title="mac-hygiene  "
-inner_w=$(( CARD_W - 1 ))
-used_len=$(( ${#banner_title} + ${#subtitle} ))
-pad_len=$(( inner_w - used_len - 2 ))
-(( pad_len < 1 )) && pad_len=1
-pad_str="$(printf ' %.0s' {1..$pad_len})"
-hrule="$(printf '━%.0s' {1..$inner_w})"
+banner_visible="mac-hygiene  ${subtitle}"
+banner_pad=$(( BOX_INNER - 4 - ${#banner_visible} ))
+(( banner_pad < 0 )) && banner_pad=0
+hrule="$(repeat_ch '━' "$BOX_INNER")"
 
 printf "${C_CYAN}┏%s┓${C_RESET}\n" "$hrule"
-printf "${C_CYAN}┃${C_RESET}  ${C_BOLD}mac-hygiene${C_RESET}  ${C_DIM}%s${C_RESET}%s${C_CYAN}┃${C_RESET}\n" "$subtitle" "$pad_str"
+printf "${C_CYAN}┃${C_RESET}  ${C_BOLD}mac-hygiene${C_RESET}  ${C_DIM}%s${C_RESET}%s  ${C_CYAN}┃${C_RESET}\n" \
+  "$subtitle" "$(repeat_ch ' ' "$banner_pad")"
 printf "${C_CYAN}┗%s┛${C_RESET}\n\n" "$hrule"
 
 TOTAL_STEPS=4
@@ -295,7 +336,7 @@ if (( ! PY_ONLY )); then
       (( kb >= 5242880 )) && bcolor="$C_RED"
       card_line "$(make_bar "$kb" "$max_kb" "$bcolor")  $(printf '%6s' "$human")  ${label}"
     done
-    card_line "${C_BORDER}$(printf '─%.0s' {1..54})${C_RESET}"
+    card_div
     card_line "$(printf '%-18s' 'Total tracked')  ${C_BOLD}$(printf '%6s' "$(fmt_kb "$sum_kb")")${C_RESET}"
   else
     card_line "${C_GREEN}✓${C_RESET} No tracked cache directories found"
@@ -352,7 +393,7 @@ else
   else
     card_line "${C_GREEN}✓${C_RESET} No custom user LaunchAgents"
   fi
-  card_line "${C_BORDER}$(printf '─%.0s' {1..54})${C_RESET}"
+  card_div
 fi
 
 # Active envs
@@ -366,7 +407,10 @@ if [[ -n "${VIRTUAL_ENV:-}" ]]; then
 else
   card_line "${C_DIM}• active venv:  <none>${C_RESET}"
 fi
-[[ -n "$py_bin" ]] && card_line "${C_GREEN}✓${C_RESET} ${py_label}: ${py_ver} ${C_DIM}(${py_bin})${C_RESET}"
+if [[ -n "$py_bin" ]]; then
+  card_line "${C_GREEN}✓${C_RESET} ${py_label}: ${py_ver}"
+  card_line "    ${C_DIM}${py_bin}${C_RESET}"
+fi
 [[ -n "$pip_bin" ]] && card_line "${C_GREEN}✓${C_RESET} ${pip_label}: ${C_DIM}${pip_bin}${C_RESET}"
 if [[ -n "$uv_ver" ]]; then
   card_line "${C_GREEN}✓${C_RESET} uv ${uv_ver}"

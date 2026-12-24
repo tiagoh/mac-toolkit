@@ -2,7 +2,7 @@
 
 Portable, zero-dependency CLI utilities for inspecting and maintaining macOS developer machines.
 
-Requires only macOS's built-in `zsh`—no external packages to install. Colors automatically turn on in interactive terminals, turn off when piped, and respect `NO_COLOR=1`.
+**Requirements:** macOS (Apple Silicon or Intel) with built-in `zsh`. Optional integrations are auto-detected (`brew`, `uv`, `poetry`, `pnpm`, `npm`, `conda`). Colors automatically turn on in interactive terminals, turn off when piped, and respect `NO_COLOR=1`.
 
 <p align="center">
   <img src="assets/mac-hygiene-demo.png" alt="mac-hygiene CLI output demo (synthetic data)" width="540" />
@@ -41,7 +41,7 @@ mac-hygiene --help   # or: mac-hygiene -h / mac-hygiene help
 | `mac-hygiene` | Full dashboard (disk, Trash, caches, apps, LaunchAgents, toolchains, Homebrew) | No |
 | `mac-hygiene --no-brew` | Full dashboard without `brew outdated --verbose` (fast / offline) | No |
 | `mac-hygiene --py` | Instant Python & Node toolchain view (replaces standalone `pyinfo`) | No |
-| `mac-hygiene --venvs` | Scan `~/code-playground` (+ `~/caveman-agent`) for `.venv` / `venv` folders | No |
+| `mac-hygiene --venvs` | Scan common dev dirs (`~/code`, `~/projects`, `~/dev`, `~/src`) for `.venv` / `venv` folders | No |
 | `mac-hygiene --venvs <DIR>` | Scan a specific directory for `.venv` / `venv` folders | No |
 | `mac-hygiene --clean --dry-run` | Preview eligible safe caches and sizes | No |
 | `mac-hygiene --clean` | Interactive `[y/N]` safe cache cleanup | Only what you confirm |
@@ -79,8 +79,12 @@ Skips disk, cache, and Homebrew scans (~0.1s, no spinner). Great right after `cd
 
 #### 4. Find large or stale virtual environments
 ```bash
-mac-hygiene --venvs              # scans ~/code-playground (+ ~/caveman-agent)
+mac-hygiene --venvs              # scans existing ~/code, ~/projects, ~/dev, ~/src
 mac-hygiene --venvs ~/projects   # scans a custom directory
+```
+Set `MAC_HYGIENE_VENV_ROOTS` (colon-separated) to override the default roots:
+```zsh
+export MAC_HYGIENE_VENV_ROOTS="$HOME/work:$HOME/personal"
 ```
 Lists every `.venv` and `venv` folder (up to depth 3) sorted by size with proportional bars and the parent project's last-modified date, plus a total count and size.
 
@@ -112,6 +116,7 @@ mac-hygiene --clean
 |---|---|
 | `NO_COLOR=1` | Disable ANSI colors |
 | `FORCE_COLOR=1` | Force ANSI colors even when output is piped |
+| `MAC_HYGIENE_VENV_ROOTS` | Colon-separated directories for `mac-hygiene --venvs` default scan |
 
 ```bash
 NO_COLOR=1 mac-hygiene --no-brew
@@ -124,6 +129,7 @@ NO_COLOR=1 mac-hygiene --no-brew
 ```text
 mac-toolkit/
 ├── README.md        # Usage, examples & safety notes
+├── LICENSE          # Apache License 2.0
 ├── .gitignore
 ├── install.sh       # Idempotent symlink installer -> ~/.local/bin
 ├── assets/
@@ -131,3 +137,9 @@ mac-toolkit/
 └── bin/
     └── mac-hygiene  # Unified CLI dashboard & optional safe cleaner
 ```
+
+---
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE).

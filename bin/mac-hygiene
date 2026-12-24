@@ -32,8 +32,9 @@ show_help() {
   printf "  ${C_GREEN}--py${C_RESET}             Instant Python & Node toolchain view (skips disk,\n"
   printf "                   caches & Homebrew; replaces standalone pyinfo)\n"
   printf "  ${C_GREEN}--venvs [DIR]${C_RESET}    Scan for .venv / venv folders sorted by size with\n"
-  printf "                   last-modified dates (default: ~/code-playground\n"
-  printf "                   and ~/caveman-agent if present)\n"
+  printf "                   last-modified dates (default: existing dirs among\n"
+  printf "                   ~/code, ~/projects, ~/dev, ~/src; or set\n"
+  printf "                   MAC_HYGIENE_VENV_ROOTS)\n"
   printf "  ${C_GREEN}--clean${C_RESET}          Interactively prune safe, rebuildable caches\n"
   printf "                   (prompts [y/N] for each item)\n\n"
   printf "${C_BOLD}OPTIONS${C_RESET}\n"
@@ -55,7 +56,9 @@ show_help() {
   printf "  mac-hygiene --clean\n\n"
   printf "${C_BOLD}ENVIRONMENT${C_RESET}\n"
   printf "  ${C_CYAN}NO_COLOR=1${C_RESET}       Disable ANSI colors (auto-disabled when piped)\n"
-  printf "  ${C_CYAN}FORCE_COLOR=1${C_RESET}    Force ANSI colors even when piped\n\n"
+  printf "  ${C_CYAN}FORCE_COLOR=1${C_RESET}    Force ANSI colors even when piped\n"
+  printf "  ${C_CYAN}MAC_HYGIENE_VENV_ROOTS${C_RESET}\n"
+  printf "                   Colon-separated dirs for --venvs default scan\n\n"
   printf "${C_BOLD}SAFETY${C_RESET}\n"
   printf "  Read-only unless run with --clean. Even in --clean mode, only\n"
   printf "  rebuildable caches (uv, poetry, pnpm, npm, brew) and ~/.Trash\n"
@@ -110,7 +113,7 @@ cleanup() {
     wait "$SPINNER_PID" 2>/dev/null || true
   fi
   (( IS_TTY )) && printf "\e[?25h"
-  rm -rf "$TMPDIR_MH"
+  [[ -n "$TMPDIR_MH" ]] && rm -rf "$TMPDIR_MH"
 }
 trap cleanup EXIT INT TERM
 
@@ -243,8 +246,19 @@ if (( VENVS_MODE )); then
     fi
     scan_roots=("${VENVS_DIR:A}")
   else
-    [[ -d "$HOME/code-playground" ]] && scan_roots+=("$HOME/code-playground")
-    [[ -d "$HOME/caveman-agent" ]] && scan_roots+=("$HOME/caveman-agent")
+    if [[ -n "${MAC_HYGIENE_VENV_ROOTS:-}" ]]; then
+      local -a custom_roots=("${(@s/:/)MAC_HYGIENE_VENV_ROOTS}")
+      local r
+      for r in "${custom_roots[@]}"; do
+        r="${r/#\~/$HOME}"
+        [[ -d "$r" ]] && scan_roots+=("${r:A}")
+      done
+    else
+      local cand
+      for cand in "$HOME/code" "$HOME/projects" "$HOME/dev" "$HOME/src"; do
+        [[ -d "$cand" ]] && scan_roots+=("$cand")
+      done
+    fi
     (( ${#scan_roots[@]} == 0 )) && scan_roots=("$HOME")
   fi
 
@@ -290,25 +304,37 @@ fi
 
 # --- Mode: --clean [--dry-run] ---
 if (( CLEAN_MODE )); then
-  typeset -a c_labels c_paths c_cmds c_sizes
+  typeset -a c_labels c_paths c_keys c_sizes
   add_clean_item() {
-    local lbl="$1" p="$2" cmd="$3"
+    local lbl="$1" p="$2" key="$3"
     [[ -e "$p" ]] || return 0
     local kb
     kb="$(du -sk "$p" 2>/dev/null | awk '{print $1}')"
     [[ -z "$kb" || "$kb" == "0" ]] && return 0
     c_labels+=("$lbl")
     c_paths+=("$p")
-    c_cmds+=("$cmd")
+    c_keys+=("$key")
     c_sizes+=("$kb")
   }
 
-  (( $+commands[uv] )) && add_clean_item "uv cache prune" "$HOME/.cache/uv" "uv cache prune"
-  (( $+commands[poetry] )) && add_clean_item "poetry cache clear" "$HOME/Library/Caches/pypoetry" "poetry cache clear --all ."
-  (( $+commands[pnpm] )) && add_clean_item "pnpm store prune" "$HOME/Library/Caches/pnpm" "pnpm store prune"
-  (( $+commands[npm] )) && add_clean_item "npm cache clean" "$HOME/.npm" "npm cache clean --force"
-  (( $+commands[brew] )) && add_clean_item "brew cleanup --prune=all" "$HOME/Library/Caches/Homebrew" "brew cleanup --prune=all"
-  add_clean_item "Empty ~/.Trash" "$HOME/.Trash" "find \"$HOME/.Trash\" -mindepth 1 -delete"
+  run_clean_action() {
+    case "$1" in
+      uv)     uv cache prune ;;
+      poetry) poetry cache clear --all . ;;
+      pnpm)   pnpm store prune ;;
+      npm)    npm cache clean --force ;;
+      brew)   brew cleanup --prune=all ;;
+      trash)  find "$HOME/.Trash" -mindepth 1 -delete ;;
+      *)      print -u2 "mac-hygiene: unknown clean action: $1"; return 1 ;;
+    esac
+  }
+
+  (( $+commands[uv] )) && add_clean_item "uv cache prune" "$HOME/.cache/uv" "uv"
+  (( $+commands[poetry] )) && add_clean_item "poetry cache clear" "$HOME/Library/Caches/pypoetry" "poetry"
+  (( $+commands[pnpm] )) && add_clean_item "pnpm store prune" "$HOME/Library/Caches/pnpm" "pnpm"
+  (( $+commands[npm] )) && add_clean_item "npm cache clean" "$HOME/.npm" "npm"
+  (( $+commands[brew] )) && add_clean_item "brew cleanup --prune=all" "$HOME/Library/Caches/Homebrew" "brew"
+  add_clean_item "Empty ~/.Trash" "$HOME/.Trash" "trash"
 
   title="Safe Cache Cleanup"
   (( DRY_RUN )) && title="Safe Cache Cleanup (dry run)"
@@ -343,7 +369,7 @@ if (( CLEAN_MODE )); then
     if [[ "$reply" == [yY] || "$reply" == [yY][eE][sS] ]]; then
       ran_any=1
       printf "  ${C_DIM}Running...${C_RESET}\n"
-      if eval "${c_cmds[$i]}"; then
+      if run_clean_action "${c_keys[$i]}"; then
         printf "  ${C_GREEN}✓${C_RESET} Done: %s\n\n" "${c_labels[$i]}"
       else
         printf "  ${C_YELLOW}!${C_RESET} Finished with warnings: %s\n\n" "${c_labels[$i]}"
@@ -444,6 +470,9 @@ collect_env() {
       /opt/homebrew/anaconda3/bin/conda \
       /opt/homebrew/Caskroom/miniconda/base/bin/conda \
       /opt/homebrew/Caskroom/miniforge/base/bin/conda \
+      /usr/local/anaconda3/bin/conda \
+      /usr/local/Caskroom/miniconda/base/bin/conda \
+      /usr/local/Caskroom/miniforge/base/bin/conda \
       "$HOME/miniforge3/bin/conda" \
       "$HOME/miniconda3/bin/conda" \
       "$HOME/anaconda3/bin/conda"; do

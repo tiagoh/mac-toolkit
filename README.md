@@ -4,6 +4,10 @@ Portable, zero-dependency CLI utilities for inspecting and maintaining macOS dev
 
 Requires only macOS's built-in `zsh`—no external packages to install. Colors automatically turn on in interactive terminals, turn off when piped, and respect `NO_COLOR=1`.
 
+<p align="center">
+  <img src="assets/mac-hygiene-demo.png" alt="mac-hygiene CLI output demo (synthetic data)" width="540" />
+</p>
+
 ---
 
 ## Install (new or home Mac)
@@ -122,6 +126,8 @@ mac-toolkit/
 ├── README.md        # Usage, examples & safety notes
 ├── .gitignore
 ├── install.sh       # Idempotent symlink installer -> ~/.local/bin
+├── assets/
+│   └── mac-hygiene-demo.png  # README demo screenshot (synthetic data)
 └── bin/
     └── mac-hygiene  # Unified CLI dashboard & optional safe cleaner
 ```
